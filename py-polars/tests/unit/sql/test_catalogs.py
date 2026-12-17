@@ -4633,6 +4633,36 @@ def test_insert_catalog_table(lake: CountingCatalog, name: str) -> None:
 
 
 @pytest.mark.write_disk
+@pytest.mark.parametrize(
+    ("query", "expected"),
+    [
+        ("VALUES (5, 'a''''b')", (5, "a''b")),
+        (
+            "SELECT array_sum(list_transform([1, 2], lambda x: x + 1)) AS k, 'l' AS v",
+            (5, "l"),
+        ),
+        (
+            "WITH s AS (SELECT k, v FROM lineitem WHERE k = 1) "
+            "SELECT k + 100 AS k, tag(v) AS v FROM s",
+            (101, "a!"),
+        ),
+    ],
+)
+def test_catalog_write_rows_as_query(
+    lake: CountingCatalog, query: str, expected: tuple[Any, ...]
+) -> None:
+    # a catalog write writes the rows its query gives when read directly
+    ctx = lake_ctx(lake)
+    ctx.execute("CREATE MACRO tag(x) AS x || '!'")
+    direct = ctx.execute(query, eager=True)
+    assert direct.rows() == [expected]
+    ctx.execute(f"INSERT INTO lineitem {query}")
+    assert table_rows(lake, "tpch", "lineitem") == [(1, "a"), (2, "b"), expected]
+    ctx.execute(f"CREATE TABLE t AS {query}")
+    assert_frame_equal(ctx.execute("SELECT * FROM t", eager=True), direct)
+
+
+@pytest.mark.write_disk
 def test_insert_catalog_table_columns(lake: CountingCatalog) -> None:
     from polars.exceptions import ColumnNotFoundError, DuplicateError
 
@@ -4675,6 +4705,66 @@ def test_insert_catalog_table_overwrite(lake: CountingCatalog) -> None:
     assert table_rows(lake, "tpch", "parted") == [(11, "a")]
     ctx.execute("INSERT OVERWRITE parted SELECT * FROM parted WHERE false")
     assert table_rows(lake, "tpch", "parted") == []
+
+
+@pytest.mark.write_disk
+def test_insert_overwrite_catalog_table_dynamic(lake: CountingCatalog) -> None:
+    ctx = lake_ctx(lake)
+    ctx.execute("CREATE TABLE e (id INT, d DATE) PARTITION BY (d)")
+    ctx.execute(
+        "INSERT INTO e VALUES (1, DATE '2026-01-01'), (2, DATE '2026-01-02'), "
+        "(3, DATE '2026-01-02'), (4, DATE '2026-01-03')"
+    )
+
+    def ids() -> list[int]:
+        return [row[0] for row in table_rows(lake, "tpch", "e")]
+
+    res = ctx.execute("SET partition_overwrite = 'dynamic'", eager=True)
+    assert res.item() == "SET partition_overwrite = 'dynamic'"
+    ctx.execute("INSERT OVERWRITE e VALUES (5, DATE '2026-01-02')")
+    assert ids() == [1, 4, 5]
+    ctx.execute("INSERT OVERWRITE e SELECT * FROM e WHERE false")
+    assert ids() == [1, 4, 5]
+    # A partition source column needs a value, NULL if meant.
+    with pytest.raises(InvalidOperationError, match="is a partition source"):
+        ctx.execute("INSERT OVERWRITE e (id) VALUES (8)")
+    ctx.execute("INSERT OVERWRITE e (id, d) VALUES (8, NULL)")
+    assert ids() == [1, 4, 5, 8]
+
+    # An unpartitioned table is one partition.
+    ctx.execute("INSERT OVERWRITE lineitem VALUES (7, 'g')")
+    assert table_rows(lake, "tpch", "lineitem") == [(7, "g")]
+    # A registered table ignores the setting.
+    ctx.register("frame", pl.LazyFrame({"a": [1]}))
+    ctx.execute("INSERT OVERWRITE frame SELECT a FROM frame WHERE false")
+    assert ctx.execute("SELECT * FROM frame", eager=True).height == 0
+
+    # Another context has the default.
+    lake_ctx(lake).execute("INSERT OVERWRITE e VALUES (6, DATE '2026-01-01')")
+    assert ids() == [6]
+    ctx.execute("SET PARTITION_OVERWRITE TO ?", params=["static"])
+    ctx.execute("INSERT OVERWRITE e VALUES (7, DATE '2026-01-02')")
+    assert ids() == [7]
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "SET other = 'dynamic'",
+        "SET partition_overwrite = 'x'",
+        "SET LOCAL partition_overwrite = 'dynamic'",
+    ],
+)
+def test_set_unsupported(query: str) -> None:
+    with pytest.raises(SQLInterfaceError, match="the one setting is"):
+        pl.SQLContext().execute(query)
+
+
+def test_set_one_statement_context() -> None:
+    query = "SET partition_overwrite = 'dynamic'"
+    for run in (pl.sql, pl.DataFrame().sql, pl.LazyFrame().sql):
+        with pytest.raises(SQLInterfaceError, match="has no effect"):
+            run(query)
 
 
 @pytest.mark.write_disk
@@ -6650,6 +6740,41 @@ def test_merge_catalog_table_files(lake: CountingCatalog) -> None:
 
 
 @pytest.mark.write_disk
+def test_merge_catalog_table_noncontiguous_files(lake: CountingCatalog) -> None:
+    from polars.sql.context import _merge_target
+
+    ctx = lake_ctx(lake)
+    ctx.execute("CREATE TABLE m (k INT, v STRING)")
+    for k in (1, 2, 3):
+        ctx.execute(f"INSERT INTO m VALUES ({k}, 'a'), ({k + 10}, 'a')")
+
+    def data_files() -> set[str]:
+        tasks = lake.load_table(("tpch", "m")).scan().plan_files()
+        return {task.file.file_path for task in tasks}
+
+    before = data_files()
+    # One scan reads every target file.
+    table = lake.load_table(("tpch", "m"))
+    plan = _merge_target(table, list(table.scan().plan_files()), None).explain()
+    assert plan.count("SCAN") == 1
+    assert "2 other sources" in plan
+    # The first and last file change, the middle one is kept.
+    ctx.execute(
+        "MERGE INTO m USING (VALUES (11, 'x'), (3, 'y')) AS s(k, v) ON m.k = s.k "
+        "WHEN MATCHED THEN UPDATE SET v = s.v"
+    )
+    assert len(before & data_files()) == 1
+    assert table_rows(lake, "tpch", "m") == [
+        (1, "a"),
+        (2, "a"),
+        (3, "y"),
+        (11, "x"),
+        (12, "a"),
+        (13, "a"),
+    ]
+
+
+@pytest.mark.write_disk
 def test_merge_catalog_table_changed_twice(lake: CountingCatalog) -> None:
     ctx = merge_ctx(lake)
     ctx.register("dup", pl.DataFrame({"k": [2, 2], "v": ["X", "Y"]}))
@@ -8011,8 +8136,11 @@ def test_catalog_time_travel_in_statements(
 def test_catalog_time_travel_branch_schema(
     lake: CountingCatalog, plmonkeypatch: PlMonkeyPatch, mode: str
 ) -> None:
+    # A plugin with only `iceberg.v1` reads a snapshot with its own schema only.
+    v1_plugin = False
     if mode in ("default", "plugin"):
-        pytest.importorskip("polars_iceberg")
+        plugin = pytest.importorskip("polars_iceberg")
+        v1_plugin = "polars.io_plugin.iceberg.v2" not in plugin._polars_io_plugin_ids
     plmonkeypatch.delenv("POLARS_ICEBERG_PLANNER", raising=False)
     if mode in ("pyiceberg", "plugin"):
         plmonkeypatch.setenv("POLARS_ICEBERG_PLANNER", mode)
@@ -8053,9 +8181,8 @@ def test_catalog_time_travel_branch_schema(
     # A branch reads with the table's schema, as `main` does.
     query = "SELECT * FROM t FOR VERSION AS OF '{}' WHERE key > 1 ORDER BY key"
     branches = {"b1": ([2], ["b"]), "main": ([2, 3], ["b", "c"])}
-    if mode == "plugin":
-        # The plugin reads a snapshot with its own schema: only `main`'s is current.
-        with pytest.raises(NotImplementedError, match="another schema than its head"):
+    if mode == "plugin" and v1_plugin:
+        with pytest.raises(NotImplementedError, match="another schema than its own"):
             ctx.execute(query.format("b1"), eager=True)
         del branches["b1"]
     for branch, (keys, values) in branches.items():
@@ -8068,7 +8195,7 @@ def test_catalog_time_travel_branch_schema(
         assert_frame_equal(pickle.loads(pickle.dumps(lf)).collect(), new)
         aggregates = f"SELECT max(key), count(note) FROM t FOR VERSION AS OF '{branch}'"
         assert ctx.execute(aggregates, eager=True).row(0) == (keys[-1], 0)
-    if mode == "plugin":
+    if mode == "plugin" and v1_plugin:
         return
 
     # A MERGE reading its own table on a branch reads it the same way.
@@ -10832,6 +10959,67 @@ def test_call_rewrite_data_files_older_spec(lake: CountingCatalog) -> None:
     assert ctx.execute(rewrite_all("p"), eager=True).rows()[0][:2] == (3, 3)
     assert {f.spec_id for f in live_files(lake, "tpch", "p")} == {1}
     assert table_rows(lake, "tpch", "p") == [(1, "a"), (2, "b"), (3, "c")]
+
+
+@pytest.mark.write_disk
+def test_replace_commit_reads_each_manifest_once(
+    lake: CountingCatalog, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pyiceberg.io import FileIO
+
+    import polars.io.iceberg._cache as cache
+    import polars.io.iceberg._sink as sink
+
+    commit_file_io = cache.commit_file_io
+    fetch, read = cache.CachedInputFile._fetch, cache.CachedInputFile._bytes
+    ios: list[Any] = []
+    fetched: list[tuple[Any, str]] = []
+    reads: list[tuple[Any, str]] = []
+
+    def spy(inner: Any) -> Any:
+        ios.append(commit_file_io(inner))
+        return ios[-1]
+
+    def counted_fetch(self: Any) -> bytes:
+        fetched.append((self._cache, Path(self.location).name))
+        return fetch(self)
+
+    def counted_read(self: Any) -> bytes:
+        reads.append((self._cache, Path(self.location).name))
+        return read(self)
+
+    monkeypatch.setattr(cache, "commit_file_io", spy)
+    monkeypatch.setattr(sink, "commit_file_io", spy)
+    monkeypatch.setattr(cache.CachedInputFile, "_fetch", counted_fetch)
+    monkeypatch.setattr(cache.CachedInputFile, "_bytes", counted_read)
+    # A scan cache too small for any file bounds no commit cache.
+    monkeypatch.setattr(
+        cache, "_global_metadata_file_cache", cache.IcebergMetadataFileCache(1)
+    )
+    ctx = lake_ctx(lake)
+    ctx.execute("CREATE TABLE p (k INT)")
+    for k in range(3):
+        ctx.execute(f"INSERT INTO p VALUES ({k})")
+    ctx.execute("UPDATE p SET k = 10 WHERE k = 0")
+    ctx.execute(rewrite_all("p"))
+    table = lake.load_table(("tpch", "p"))
+    pl.LazyFrame({"k": [7]}, schema={"k": pl.Int32}).sink_iceberg(
+        table, mode="overwrite"
+    )
+    assert len(ios) == 3
+    for commit_io in ios:
+        commit_cache = commit_io.cache
+        names = [n for c, n in fetched if c is commit_cache]
+        read_names = [n for c, n in reads if c is commit_cache]
+        # Also for catalogs that check the table's FileIO.
+        assert isinstance(commit_io, FileIO)
+        # Released after the commit.
+        assert len(commit_cache) == 0
+        # From storage once, and manifests, not only lists, again from memory.
+        assert len(names) == len(set(names))
+        assert any(read_names.count(n) > 1 for n in names if not n.startswith("snap-"))
+    assert not isinstance(table.io, cache.CachingFileIO)
+    assert table_rows(lake, "tpch", "p") == [(7,)]
 
 
 @pytest.mark.write_disk

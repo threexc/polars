@@ -13,6 +13,11 @@ from polars._utils.logging import eprint
 from polars._utils.wrap import wrap_ldf
 from polars.exceptions import ComputeError
 from polars.io.cloud._utils import NoPickleOption
+from polars.io.iceberg._cache import (
+    commit_file_io,
+    release_commit_file_io,
+    uncached_file_io,
+)
 from polars.io.iceberg._catalog_resolver import check_catalog_name, resolve_catalog
 from polars.io.iceberg._dataset import (
     IcebergCatalogConfig,
@@ -22,7 +27,6 @@ from polars.io.iceberg._utils import (
     _cast_columns,
     _exact_col,
     _exact_field,
-    _is_null_pushdown_safe,
     _normalize_windows_iceberg_file_uri,
     predicate_to_pyiceberg_delete_filter,
 )
@@ -213,7 +217,8 @@ def _copy_table_state(src: pyiceberg.table.Table, dst: pyiceberg.table.Table) ->
         raise ValueError(msg)
     dst.metadata = src.metadata
     dst.metadata_location = src.metadata_location
-    dst.io = src.io
+    # A commit's read cache stays with the commit.
+    dst.io = uncached_file_io(src.io)
     dst.config = src.config
 
 
@@ -1073,20 +1078,35 @@ def _data_files_for_commit(
 def _written_partitions(
     table_metadata: TableMetadata, sinked_files: list[_IcebergSinkedFile]
 ) -> set[Record]:
-    """The partitions of the default spec that `sinked_files` are written to."""
+    """The partitions of the default spec that the rows of `sinked_files` are in."""
     spec = table_metadata.spec()
     schema = table_metadata.schema()
     _check_dynamic_overwrite_spec(spec, schema)
-    return {_partition_record(keys, spec, schema) for *_, keys in sinked_files}
+    return {
+        _partition_record(keys, spec, schema)
+        for _, rows, *_, keys in sinked_files
+        if rows > 0
+    }
 
 
 def _dynamic_overwrite_filter(
     table_metadata: TableMetadata, partitions: set[Record]
 ) -> BooleanExpression:
     """Match the rows of `partitions` (of the default spec)."""
-    from pyiceberg.expressions import AlwaysFalse, And, EqualTo, IsNull, Or, Reference
+    from pyiceberg.expressions import (
+        AlwaysFalse,
+        AlwaysTrue,
+        And,
+        EqualTo,
+        IsNull,
+        Or,
+        Reference,
+    )
 
     spec = table_metadata.spec()
+    if not spec.fields:
+        # An unpartitioned table is one partition.
+        return AlwaysTrue() if partitions else AlwaysFalse()
     schema = table_metadata.schema()
     names = [schema.find_column_name(field.source_id) for field in spec.fields]
 
@@ -1115,9 +1135,8 @@ def _check_dynamic_overwrite_spec(spec: PartitionSpec, schema: Schema) -> None:
     from pyiceberg.transforms import IdentityTransform
     from pyiceberg.types import DoubleType, FloatType
 
-    if spec.is_unpartitioned():
-        msg = "partition_overwrite='dynamic' requires a partitioned Iceberg table"
-        raise ValueError(msg)
+    from polars.io.iceberg._delete import _under_optional_struct
+
     for field in spec.fields:
         if not isinstance(field.transform, IdentityTransform):
             msg = (
@@ -1142,9 +1161,7 @@ def _check_dynamic_overwrite_spec(spec: PartitionSpec, schema: Schema) -> None:
             raise NotImplementedError(msg)
         # A null optional ancestor makes the source column null, which
         # `IsNull` does not match.
-        source_name = schema.find_column_name(field.source_id)
-        assert source_name is not None
-        if not _is_null_pushdown_safe(source_name.split("."), schema):
+        if _under_optional_struct(schema, field.source_id):
             msg = (
                 "partition_overwrite='dynamic' does not support partition source "
                 f"columns nested within an optional struct (partition field "
@@ -2266,16 +2283,18 @@ class IcebergSinkState:
             )
             return
 
+        replace = self.replace_files
+        # An append reads no manifest twice.
+        commit_io = table.io if replace is None else commit_file_io(table.io)
         sink_catalog = _SinkCatalog(table.catalog, self.sink_uuid_str, verbose=verbose)
         wrapped = Table(
             table.name(),
             table.metadata,
             table.metadata_location,
-            table.io,
+            commit_io,
             sink_catalog,  # type: ignore[arg-type]
             table.config,
         )
-        replace = self.replace_files
         transaction = (
             _sink_transaction(
                 wrapped,
@@ -2339,6 +2358,8 @@ class IcebergSinkState:
                 _raise_if_base_changed(table, spec_id, e, check=self._check_base)
             _copy_table_state(sink_catalog.landed_after(table, e), table)
             return
+        finally:
+            release_commit_file_io(commit_io)
 
         if verbose:
             elapsed = perf_counter() - start_instant
@@ -2484,12 +2505,13 @@ class IcebergSinkState:
             spec_id=table.metadata.default_spec_id,
             isolation="delete",
         )
+        commit_io = commit_file_io(table.io)
         sink_catalog = _SinkCatalog(table.catalog, self.sink_uuid_str, verbose=verbose)
         wrapped = Table(
             table.name(),
             table.metadata,
             table.metadata_location,
-            table.io,
+            commit_io,
             sink_catalog,  # type: ignore[arg-type]
             table.config,
         )
@@ -2539,6 +2561,8 @@ class IcebergSinkState:
             # not committed: these files are of this commit only
             _remove_files(self.storage_file_io(), rewritten_paths)
             raise
+        finally:
+            release_commit_file_io(commit_io)
 
         _copy_table_state(wrapped, table)
 

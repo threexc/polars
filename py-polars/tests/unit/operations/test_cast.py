@@ -536,7 +536,7 @@ def test_cast_decimal_to_decimal_high_precision() -> None:
     assert result.to_list() == values
 
 
-@pytest.mark.parametrize("value", [float("inf"), float("nan")])
+@pytest.mark.parametrize("value", [float("inf"), float("nan"), 1e9, -1e9])
 def test_invalid_cast_float_to_decimal(value: float) -> None:
     s = pl.Series([value], dtype=pl.Float64)
     with pytest.raises(
@@ -715,6 +715,45 @@ def test_cast_temporal_in_range_keeps_sorted_flag_30077(
     s = pl.Series(values, dtype=from_dtype).sort()
     assert s.flags["SORTED_ASC"]
     assert s.cast(to_dtype, strict=False).flags["SORTED_ASC"]
+
+
+@pytest.mark.parametrize("descending", [False, True])
+@pytest.mark.parametrize(
+    ("values", "from_dtype", "to_dtype"),
+    [
+        ([0, 1, 2**32], pl.Int64, pl.Int32),
+        ([1, 2, 2**31], pl.UInt32, pl.Int32),
+        ([1, 2, 256], pl.UInt64, pl.UInt8),
+        ([1.0, 2.0, float("nan")], pl.Float64, pl.Int32),
+    ],
+)
+def test_cast_wrapping_overflow_unsets_sorted_flag(
+    values: list[Any],
+    from_dtype: PolarsDataType,
+    to_dtype: PolarsDataType,
+    descending: bool,
+) -> None:
+    s = pl.Series(values, dtype=from_dtype).sort(descending=descending)
+    assert s.flags["SORTED_DESC" if descending else "SORTED_ASC"]
+
+    # the last value wraps (or NaN becomes 0), so the result is no longer sorted
+    result = s.cast(to_dtype, wrap_numerical=True)
+    assert not result.flags["SORTED_ASC"]
+    assert not result.flags["SORTED_DESC"]
+    assert result.min() == min(result.to_list())
+    assert result.max() == max(result.to_list())
+
+
+@pytest.mark.parametrize(
+    ("from_dtype", "to_dtype"),
+    [(pl.Int32, pl.Int64), (pl.UInt32, pl.Int64), (pl.UInt8, pl.UInt16)],
+)
+def test_cast_wrapping_lossless_keeps_sorted_flag(
+    from_dtype: PolarsDataType, to_dtype: PolarsDataType
+) -> None:
+    # scans cast to a lossless supertype with wrapping (to skip overflow checks)
+    s = pl.Series([None, 1, 2], dtype=from_dtype).sort()
+    assert s.cast(to_dtype, wrap_numerical=True).flags["SORTED_ASC"]
 
 
 def test_cast_integer_to_decimal() -> None:
@@ -1240,6 +1279,32 @@ def test_int_cast_multi_chunk_and_slice() -> None:
     )
     assert s.cast(pl.UInt8).to_list() == [1, None, 255, 2]
     assert s.slice(1, 3).cast(pl.Int16).to_list() == [None, 255, 2]
+
+
+@pytest.mark.parametrize(
+    ("expr", "dtype", "non_strict"),
+    [
+        (pl.concat_list(pl.lit(1000), pl.lit(2)), pl.List(pl.Int8), [None, 2]),
+        (pl.concat_list(pl.lit(-1), pl.lit(2)), pl.List(pl.UInt8), [None, 2]),
+        (pl.concat_list(pl.lit(1000.5), pl.lit(2.0)), pl.List(pl.Int8), [None, 2]),
+        (
+            pl.concat_list(pl.lit(1000), pl.lit(2)),
+            pl.List(pl.Decimal(3, 1)),
+            [None, Decimal("2.0")],
+        ),
+        (pl.concat_arr(pl.lit(1000), pl.lit(2)), pl.Array(pl.Int8, 2), [None, 2]),
+        (pl.struct(a=pl.lit(1000)), pl.Struct({"a": pl.Int8}), {"a": None}),
+    ],
+)
+def test_strict_cast_nested_dyn_literal_out_of_range(
+    expr: pl.Expr, dtype: PolarsDataType, non_strict: Any
+) -> None:
+    q = pl.LazyFrame().select(expr.cast(dtype, strict=True))
+    with pytest.raises(InvalidOperationError, match="conversion from"):
+        q.collect()
+
+    q = pl.LazyFrame().select(x=expr.cast(dtype, strict=False))
+    assert q.collect().to_dict(as_series=False) == {"x": [non_strict]}
 
 
 _FLOAT_DTYPES = {pl.Float16: np.float16, pl.Float32: np.float32, pl.Float64: np.float64}
